@@ -1,0 +1,38 @@
+flowchart LR
+    U(["👤 Persona<br/>cajero · administrador · auditor"])
+
+    subgraph Caja["💵 Caja del comercio"]
+        CAM["📷 Webcam<br/>cámara de la terminal<br/>(ESP32-CAM en el físico)"]
+        ESP["🔌 Terminal ESP32 · Wokwi<br/>OLED con íconos y anillo<br/>relé de gaveta · LEDs · buzzer<br/>sin teclado: no se toca nada"]
+    end
+
+    P["🖥️ Panel web · React + Tailwind<br/>registro y login con rostro<br/>Nuevo retiro → verificación facial<br/>movimientos · alertas · análisis"]
+
+    DJ["⚙️ API Django + DRF<br/>OpenCV YuNet + SFace (1:1 / 1:N)<br/>motor de riesgo · límites<br/>📒 libro inalterable (cadena HMAC)"]
+
+    DB[("🗄️ MySQL · identia<br/>movimientos · saldos · auditoría<br/>plantillas cifradas AES-256-GCM")]
+
+    AN["📊 Análisis de datos<br/>página Análisis + script Python"]
+
+    subgraph AWS["☁️ AWS us-east-1 · CloudFormation"]
+        S3[("S3 privado<br/>respaldo de plantillas<br/>SSE-KMS · solo TLS")]
+        KMS["🔑 KMS<br/>llave propia con rotación"]
+        IAM["IAM<br/>mínimo privilegio"]
+    end
+
+    U -- "1 · pide la acción" --> P
+    U -- "rostro" --> CAM
+    P -- "2 · HTTPS + JWT (+MFA)" --> DJ
+    ESP <-- "3 · toma la solicitud, ordena cada captura<br/>y recibe el resultado: abrir gaveta (HTTPS + HMAC)" --> DJ
+    CAM -- "4 · cuadro solo con orden abierta" --> P
+    DJ -- "saldo atómico + sello" --> DB
+    DB --> AN
+    DJ -- "outbox → PutObject" --> S3
+    KMS -. "cifra" .-> S3
+    KMS -. "GenerateDataKey" .-> DJ
+    IAM -. "permisos" .-> DJ
+
+    classDef box fill:#eef6ff,stroke:#1f63d8,color:#0f172a
+    classDef cloud fill:#fff7ed,stroke:#f59e0b,color:#0f172a
+    class CAM,ESP,P,DJ,DB,AN box
+    class S3,KMS,IAM cloud

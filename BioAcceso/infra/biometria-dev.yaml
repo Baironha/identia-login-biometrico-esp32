@@ -1,0 +1,117 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Identia - Almacenamiento en la nube de las plantillas biometricas (entorno de desarrollo).
+  Llave KMS con rotacion + bucket S3 privado, versionado y cifrado con SSE-KMS.
+  Solo se guardan plantillas faciales cifradas (AES-256-GCM, llave de datos de KMS). Nunca fotos.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedPattern: "[a-z0-9-]+"
+
+Resources:
+  BiometricKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub "Identia ${Environment} - cifrado de plantillas biometricas"
+      EnableKeyRotation: true
+      KeySpec: SYMMETRIC_DEFAULT
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          # La cuenta administra la llave por IAM (principio de menor privilegio en las politicas).
+          - Sid: AccountAdmin
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: "kms:*"
+            Resource: "*"
+
+  BiometricKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/identia-biometria-${Environment}"
+      TargetKeyId: !Ref BiometricKey
+
+  BiometricBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "identia-biometria-${Environment}-${AWS::AccountId}-${AWS::Region}"
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt BiometricKey.Arn
+            BucketKeyEnabled: true
+      LifecycleConfiguration:
+        Rules:
+          # Derecho al olvido: las versiones borradas desaparecen a los 30 dias.
+          - Id: expirar-versiones-borradas
+            Status: Enabled
+            NoncurrentVersionExpiration: { NoncurrentDays: 30 }
+            ExpiredObjectDeleteMarker: true
+          - Id: limpiar-cargas-incompletas
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
+
+  BiometricBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BiometricBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: SoloTLS
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt BiometricBucket.Arn
+              - !Sub "${BiometricBucket.Arn}/*"
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+          - Sid: SoloCifradoConLaLlaveDeIdentia
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:PutObject"
+            Resource: !Sub "${BiometricBucket.Arn}/*"
+            Condition:
+              StringNotEqualsIfExists:
+                "s3:x-amz-server-side-encryption-aws-kms-key-id": !GetAtt BiometricKey.Arn
+
+  # Permisos minimos que necesita el backend de Identia (adjuntar al usuario/rol que lo ejecuta).
+  IdentiaAppPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "IdentiaBiometria-${Environment}-App"
+      Description: Subir/borrar plantillas cifradas y usar la llave KMS de Identia
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Plantillas
+            Effect: Allow
+            Action: ["s3:PutObject", "s3:DeleteObject"]
+            Resource: !Sub "${BiometricBucket.Arn}/plantillas/*"
+          - Sid: LlaveDeDatos
+            Effect: Allow
+            Action: ["kms:GenerateDataKey", "kms:Decrypt"]
+            Resource: !GetAtt BiometricKey.Arn
+
+Outputs:
+  BucketName:
+    Value: !Ref BiometricBucket
+  KeyArn:
+    Value: !GetAtt BiometricKey.Arn
+  AppPolicyArn:
+    Value: !Ref IdentiaAppPolicy

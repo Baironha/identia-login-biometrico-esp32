@@ -1,0 +1,15 @@
+node_modules/
+dist/
+__pycache__/
+*.pyc
+.env
+db.sqlite3
+staticfiles/
+.venv/
+tools/tunnel.log
+tools/tunnel_url.txt
+
+# Temporales y modelos (se descargan con: python manage.py download_models)
+tools/_*
+backend/models/*.onnx
+subir_github.bat

@@ -1,0 +1,13 @@
+Django==5.1.15
+djangorestframework==3.17.2
+djangorestframework-simplejwt==5.5.1
+django-cors-headers==4.9.0
+boto3[crt]==1.44.19
+cryptography==50.0.1
+pillow==12.3.0
+pyotp==2.12.4
+PyMySQL==1.2.4
+gunicorn==27.0.1
+whitenoise==6.12.0
+opencv-python-headless==5.1.0.95
+numpy==2.5.5

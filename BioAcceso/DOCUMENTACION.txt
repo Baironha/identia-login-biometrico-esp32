@@ -1,0 +1,319 @@
+================================================================================
+ LOGIN BIOMÉTRICO CON ESP32 (IDENTIA)
+ Documentación del proyecto
+ Curso: Interacción Persona-Máquina (TTCT0020) · LEAD University
+ Profesor: Ing. Jason Granados Bolaños
+ Estudiante: Bairon Horna Álvarez
+ Fecha: diciembre de 2026
+================================================================================
+
+
+1. DESCRIPCIÓN GENERAL
+--------------------------------------------------------------------------------
+Identia es una idea de negocio para comercios pequeños (restaurantes, ferreterías,
+farmacias) que controla quién entra al sistema y quién saca dinero de la caja
+chica. Este proyecto implementa el LOGIN BIOMÉTRICO: cada persona registra su
+rostro una vez en una terminal ESP32 y después entra al sistema solo mirando la
+cámara, sin contraseñas compartidas y sin tocar la terminal.
+
+Problema que resuelve:
+  - En muchos comercios todos usan la misma contraseña o la tienen anotada.
+  - Si falta dinero o se borra algo, el sistema sabe qué usuario entró, pero no
+    qué persona estaba frente a la computadora.
+
+Solución:
+  - Registro "tipo huella": perfil izquierdo, perfil derecho y de frente.
+  - Login: de frente y un perfil elegido al azar (una foto impresa no sirve).
+  - El ESP32 guía cada paso con pantalla, luces y sonido.
+  - Solo se guardan plantillas cifradas del rostro, nunca fotos.
+
+
+2. CUMPLIMIENTO DE LOS REQUISITOS DEL PROYECTO
+--------------------------------------------------------------------------------
+  Requisito del enunciado        Cómo se cumple
+  -----------------------------  ------------------------------------------------
+  ESP32 como núcleo              Terminal en Wokwi: ordena cada captura, OLED,
+                                 LEDs, buzzer, relé, WiFi + TLS, firma HMAC y
+                                 telemetría (señal, temperatura, memoria).
+  Interacción                    Visual y gestual, sin contacto: la persona gira
+                                 el rostro según lo que indica la terminal.
+  Uso de la nube                 AWS S3 + KMS (respaldo cifrado de plantillas),
+                                 creado con CloudFormation.
+  Análisis de datos              Página "Análisis de datos" (tablero) con datos
+                                 recolectados por el ESP32.
+  Justificación IPM              docs/ipm-justificacion.md y la presentación.
+  Código documentado             Comentarios en el firmware, backend y frontend;
+                                 README.md y esta documentación.
+  Arquitectura                   docs/arquitectura.png
+  Base de datos con evidencia    Tablas en MySQL y objetos cifrados en S3.
+  Presentación de 10 minutos     Login_biometrico_ESP32.pptx
+
+
+3. ARQUITECTURA
+--------------------------------------------------------------------------------
+
+   Persona ──(pide registro/login)──> Panel web (React)
+      │                                   │  HTTPS + JWT
+      │ rostro                            ▼
+      ▼                              Backend Django + DRF ──> MySQL (identia)
+   Webcam  <──(orden de captura)──   (OpenCV, cifrado,           │
+      │                               análisis de datos)         │ respaldo
+      │ cuadro (solo con orden)           ▲                      ▼
+      └──────────> Panel ─────────────────┘               AWS S3 + KMS
+                                          ▲
+   Terminal ESP32 (Wokwi) ──HTTPS + firma HMAC──┘
+     - consulta si hay solicitudes (long-poll)
+     - ordena cada captura
+     - recibe el resultado y avisa con OLED, LEDs y buzzer
+     - envía telemetría cada minuto
+
+Componentes:
+  - Terminal ESP32 (Wokwi):  esp32/wokwi/sketch.ino
+  - Backend:                 backend/  (Django 5 + Django REST Framework)
+  - Frontend (panel web):    frontend/ (React 19 + Vite + Tailwind CSS 4)
+  - Base de datos:           MySQL 8, base "identia"
+  - Nube:                    AWS S3 + KMS + IAM (infra/biometria-dev.yaml)
+  - Túnel de desarrollo:     cloudflared (tools/tunel.ps1)
+
+
+4. TERMINAL ESP32
+--------------------------------------------------------------------------------
+Proyecto Wokwi: https://wokwi.com/projects/482615883607002113
+Firmware: identia-2.2.0
+
+Qué maneja:
+  - Pantalla OLED SSD1306 (I2C): ícono de cara que indica hacia dónde girar,
+    anillo de progreso y resultado.
+  - Cámara: el ESP32 decide cuándo se toma cada foto. Wokwi no simula cámaras,
+    por eso la cámara es la webcam de la computadora; con un ESP32-CAM la foto
+    saldría del propio dispositivo (solo cambia la función triggerCapture()).
+  - LED verde / LED rojo y buzzer: resultado inmediato (2 tonos = acierto,
+    3 pitidos = fallo).
+  - LED de destello: marca cada captura.
+  - Relé: abre la gaveta en un retiro de caja chica aprobado.
+  - WiFi + HTTPS: valida el certificado raíz; conexión persistente; reintenta
+    sola si se cae la red (Wokwi-GUEST a veces falla).
+  - Seguridad: cada petición va firmada con HMAC-SHA256 (secreto del
+    dispositivo + hora NTP + número único). Un secreto alterado recibe 401.
+  - Telemetría: cada 60 s envía señal WiFi (RSSI), temperatura interna, memoria
+    libre, tiempo encendido y latencia de red medida.
+
+Qué NO hace: el reconocimiento facial. El ESP32 controla la interacción y el
+servidor compara el rostro con OpenCV.
+
+Ciclo principal (loop):
+  1. Cada 0,7 s pregunta al backend si hay una solicitud nueva
+     (GET /api/terminal/biometric-login/next/). Wokwi no recibe conexiones,
+     por eso consulta.
+  2. Si hay una, ejecuta biometricFlow(): muestra la etapa, ordena capturas
+     (POST .../capture/) hasta completar cada lado, consulta el resultado y
+     avisa con OLED, LEDs y buzzer.
+  3. Cada 60 s envía el heartbeat con la telemetría.
+
+
+5. FLUJOS
+--------------------------------------------------------------------------------
+Registro:
+  1. La persona escribe nombre, correo y contraseña y acepta el consentimiento.
+  2. El backend crea la solicitud; el ESP32 la toma.
+  3. El ESP32 guía tres fotos: perfil izquierdo, perfil derecho y frente.
+     Si una foto sale mal, pide una corrección ("Gire más", "Acérquese",
+     "Más luz", "Solo una persona").
+  4. El backend convierte cada foto en un vector, lo cifra y lo guarda.
+     La foto se descarta.
+  5. La cuenta queda activa; el panel muestra "Registro exitoso" y lleva al
+     login.
+
+Login:
+  1. La persona escribe su correo y elige "Datos biométricos".
+  2. El ESP32 pide de frente y un perfil elegido al azar.
+  3. El backend compara 1:1 con el registro de esa persona (umbral 0,4).
+  4. Acierto: LED verde, tono y entra al panel. Fallo: LED rojo y 3 pitidos.
+
+Retiro de caja chica (parte de Identia):
+  1. Un administrador pide el retiro en el panel (monto y concepto).
+  2. La terminal verifica el rostro de quien lo pidió.
+  3. Si coincide: se descuenta el saldo, se sella en el libro y el relé abre
+     la gaveta. Si no: no se descuenta nada.
+
+
+6. BACKEND
+--------------------------------------------------------------------------------
+Tecnologías: Python, Django 5, Django REST Framework, OpenCV (YuNet para detectar
+la cara, SFace para convertirla en un vector de 128 números), cryptography
+(AES-256-GCM), boto3 (AWS).
+
+Archivos principales (backend/core/):
+  - biometric_flow.py   Registro, login y retiro: solicitudes, capturas y cierre.
+  - biometrics.py       Análisis de cada cuadro, plantillas, cifrado y KMS.
+  - views_biometric.py  Rutas del panel y de la terminal para la biometría.
+  - analysis.py         Cálculo del tablero de análisis de datos.
+  - cloud_sync.py       Respaldo de plantillas cifradas en AWS S3.
+  - models.py           Modelos de la base de datos.
+  - services.py / risk.py / ledger.py  Caja chica, motor de riesgo y libro.
+
+Rutas principales:
+  Panel (navegador):
+    POST /api/auth/register/start/              Inicia un registro
+    POST /api/auth/biometric/start/             Inicia un login con rostro
+    GET  /api/auth/biometric/<id>/status/       Estado de la solicitud
+    GET  /api/auth/biometric/<id>/capture-orders/  Orden de captura abierta
+    POST /api/auth/biometric/<id>/frames/       Envía el cuadro de la webcam
+    GET  /api/analysis/?days=30                 Datos del tablero
+  Terminal ESP32 (firmadas con HMAC):
+    GET  /api/terminal/biometric-login/next/    ¿Hay solicitud nueva?
+    POST /api/terminal/biometric-login/<id>/capture/  Ordena una captura
+    GET  /api/terminal/biometric-login/<id>/    Resultado
+    POST /api/terminal/heartbeat/               Telemetría
+
+Comportamientos importantes:
+  - La webcam solo puede enviar un cuadro si responde a una orden abierta del
+    ESP32, de un solo uso, que vence a los pocos segundos.
+  - Si AWS KMS no responde (por ejemplo, venció la sesión de "aws login"), las
+    plantillas nuevas se cifran con la llave local y el registro no se cae.
+  - Si algo falla al cerrar una solicitud, se rechaza con un motivo claro en
+    vez de quedar "verificando".
+  - Bloqueo de 15 minutos tras 5 intentos fallidos (contraseña o rostro).
+
+Pruebas automáticas: 93 pruebas (python manage.py test core).
+
+
+7. FRONTEND (PANEL WEB)
+--------------------------------------------------------------------------------
+Tecnologías: React 19, Vite, Tailwind CSS 4, Recharts.
+  - Registro (/registro): formulario, consentimiento y captura guiada con una
+    cabeza 3D que gira hacia el lado pedido; modales de éxito y de error.
+  - Login (/login): pestañas "Contraseña" y "Datos biométricos".
+  - Análisis de datos (/analisis): tablero con los datos del ESP32.
+  - Seguridad, Movimientos, Cajas, Usuarios, Auditoría.
+
+
+8. BASE DE DATOS (MySQL · identia)
+--------------------------------------------------------------------------------
+Tablas más importantes:
+  - auth_user / core_userprofile     Cuentas y su estado.
+  - core_biometricloginrequest       Cada intento de registro o login: tipo,
+                                     resultado, motivo, hora de inicio, cuándo lo
+                                     tomó el ESP32 y cuándo terminó.
+  - core_captureorder                Cada foto ordenada por el ESP32: lado,
+                                     si fue válida, corrección, tiempos y latencia.
+  - core_biometrictemplate           Plantillas cifradas (una por lado).
+  - core_terminaltelemetry           Telemetría del ESP32 cada minuto.
+  - core_cloudsynctask               Cola de respaldo hacia S3.
+  - core_auditlog                    Bitácora de auditoría.
+
+Consultas de evidencia:
+  SELECT created_at, purpose, email, status, reason
+    FROM identia.core_biometricloginrequest ORDER BY created_at DESC LIMIT 10;
+  SELECT stage, key_source, LEFT(ciphertext, 40)
+    FROM identia.core_biometrictemplate LIMIT 6;
+  SELECT created_at, rssi, temperature, rtt_ms
+    FROM identia.core_terminaltelemetry ORDER BY created_at DESC LIMIT 10;
+
+
+9. NUBE (AWS)
+--------------------------------------------------------------------------------
+Región: us-east-1. Plantilla: infra/biometria-dev.yaml (CloudFormation),
+pila "identia-biometria-dev".
+  - KMS: llave propia con rotación; genera las llaves de datos para cifrar.
+  - S3: bucket privado "identia-biometria-dev-797161732640-us-east-1",
+    carpeta plantillas/. Cifrado SSE-KMS, solo TLS, versionado, sin acceso
+    público.
+  - IAM: política de mínimo privilegio para la aplicación.
+Ver los datos:
+  https://us-east-1.console.aws.amazon.com/s3/buckets/identia-biometria-dev-797161732640-us-east-1?region=us-east-1&prefix=plantillas/
+
+
+10. ANÁLISIS DE DATOS
+--------------------------------------------------------------------------------
+Pregunta: ¿Qué tan rápido y confiable es el acceso guiado por el ESP32, y por
+qué falla?
+
+De dónde salen los datos: de la base MySQL; los genera la interacción real con
+la terminal. La página los calcula cada vez que se abre.
+
+Qué se recopila:
+  - Cada intento: tipo, acierto o fallo, motivo, hora de inicio, cuándo lo tomó
+    el ESP32 y cuándo terminó.
+  - Cada foto: lado de la cara, si fue válida, corrección pedida, tiempo y
+    latencia medida por el ESP32.
+  - Cada minuto: señal WiFi, temperatura, memoria libre, tiempo encendido y
+    latencia de red.
+  - No se analiza ninguna foto ni dato de la cara.
+
+Qué muestra el tablero:
+  - Intentos, aciertos, fallos y tasa de acierto.
+  - Tiempo por intento, respuesta de la terminal y tiempo por captura.
+  - Capturas válidas al primer intento.
+  - Por qué falló y correcciones más pedidas.
+  - Capturas por lado de la cara, intentos por tipo y por hora.
+  - Señal WiFi, temperatura y latencia del ESP32 en el tiempo.
+
+
+11. SEGURIDAD
+--------------------------------------------------------------------------------
+  - Firma HMAC-SHA256 por petición del ESP32 (con hora y número único).
+  - HTTPS en todas las comunicaciones.
+  - Plantillas cifradas con AES-256-GCM y proyección aleatoria por persona
+    (revocables); llaves de datos de AWS KMS.
+  - Perfil al azar en el login (prueba de vida básica contra fotos).
+  - Bloqueo tras 5 intentos fallidos; MFA opcional (TOTP).
+  - El login no revela si un correo existe.
+  - Bitácora de auditoría.
+
+
+12. CÓMO EJECUTARLO
+--------------------------------------------------------------------------------
+Requisitos: Python 3.12, Node 20+, MySQL 8, cloudflared, AWS CLI.
+
+Backend (PowerShell, dentro de BioAcceso\backend):
+  .\.venv\Scripts\Activate.ps1
+  python manage.py migrate
+  python manage.py runserver
+
+Frontend (otra ventana, dentro de BioAcceso\frontend):
+  npm run dev          -> http://localhost:5173
+
+Túnel para el ESP32 (otra ventana, dentro de BioAcceso):
+  powershell -File tools\tunel.ps1
+  (si la URL cambia, actualizar API_BASE en el sketch de Wokwi)
+
+AWS (antes de presentar):
+  aws login            (región us-east-1)
+
+Wokwi: abrir el proyecto, presionar ▶ y dejar la ventana visible.
+
+
+13. PROBLEMAS FRECUENTES
+--------------------------------------------------------------------------------
+  - "Terminal desconectada": el backend o el túnel no están corriendo, la URL
+    del túnel cambió o la ventana de Wokwi quedó oculta.
+  - "No module named pymysql": falta activar el venv (.venv).
+  - "aws" no se reconoce: recargar el PATH de PowerShell o usar la ruta
+    completa de aws.exe.
+  - Error de KMS / "session has expired": ejecutar "aws login".
+  - Error 500 en Análisis: falta "python manage.py migrate".
+  - El login falla siempre: revisar que el correo sea exactamente el mismo del
+    registro.
+
+
+14. IMPLEMENTACIONES FUTURAS
+--------------------------------------------------------------------------------
+  1. Usar un dispositivo físico: ESP32-S3 con cámara propia, OLED, LEDs,
+     buzzer y relé.
+  2. Que el sistema decida solo: ajustar el umbral según la luz, avisar por
+     correo cuando se bloquea una cuenta y pedir un nuevo registro si alguien
+     falla seguido.
+
+
+15. ESTRUCTURA DE CARPETAS
+--------------------------------------------------------------------------------
+BioAcceso/
+  backend/        API Django (core/, config/, models/ de OpenCV)
+  frontend/       Panel web React
+  esp32/wokwi/    Firmware de la terminal (sketch.ino, diagram.json)
+  infra/          Plantillas de CloudFormation
+  analisis/       Análisis en Python (gráficos PNG)
+  docs/           Arquitectura, seguridad, justificación IPM, guía de la demo
+  MDs/            Documentos de trabajo para Cursor
+  tools/          Scripts (túnel, AWS)
